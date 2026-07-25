@@ -105,9 +105,13 @@ def apply_joint_targets(
     """
     Pose joints without ROS / without requiring timeline play.
 
-    Writes PhysX JointState position + Drive target on each named joint prim.
+    ``joint_targets`` are ROS units (radians revolute, metres prismatic).
+    USD angular Drive / JointState attrs use degrees — converted here.
+
     Returns number of joints updated.
     """
+    import math
+
     import omni.usd
     from pxr import PhysxSchema, UsdPhysics
 
@@ -120,49 +124,66 @@ def apply_joint_targets(
     for prim in stage.Traverse():
         path = str(prim.GetPath())
         if not path.startswith(prim_path.rstrip("/") + "/") and path != prim_path:
-            # allow exact robot root children only
             if not path.startswith(prim_path):
                 continue
         name = prim.GetName()
         if name not in joint_targets:
             continue
-        angle = float(joint_targets[name])
+        value = float(joint_targets[name])
 
-        # Drive target (used when PhysX is playing)
+        # Prefer existing drive axis (revolute=angular, prismatic=linear)
+        axis = "angular"
         drive = UsdPhysics.DriveAPI.Get(prim, "angular")
         if not drive:
-            drive = UsdPhysics.DriveAPI.Apply(prim, "angular")
+            drive = UsdPhysics.DriveAPI.Get(prim, "linear")
+            if drive:
+                axis = "linear"
+            else:
+                drive = UsdPhysics.DriveAPI.Apply(prim, "angular")
+
+        # Angular USD attrs are degrees; linear stays metres.
+        usd_value = math.degrees(value) if axis == "angular" else value
+
         tattr = drive.GetTargetPositionAttr()
         if not tattr:
             tattr = drive.CreateTargetPositionAttr(0.0)
-        tattr.Set(angle)
+        tattr.Set(usd_value)
 
-        # Joint state (teleports authored/sim joint angle when supported)
         try:
-            state = PhysxSchema.JointStateAPI.Get(prim, "angular")
+            state = PhysxSchema.JointStateAPI.Get(prim, axis)
             if not state:
-                state = PhysxSchema.JointStateAPI.Apply(prim, "angular")
+                state = PhysxSchema.JointStateAPI.Apply(prim, axis)
             pattr = state.GetPositionAttr()
             if not pattr:
                 pattr = state.CreatePositionAttr(0.0)
-            pattr.Set(angle)
+            pattr.Set(usd_value)
             vattr = state.GetVelocityAttr()
             if not vattr:
                 vattr = state.CreateVelocityAttr(0.0)
             vattr.Set(0.0)
         except Exception:
-            # Older schemas may only have raw attributes
             for attr_name in (
-                "state:angular:physics:position",
-                "state:angular:physics:velocity",
+                f"state:{axis}:physics:position",
+                f"state:{axis}:physics:velocity",
             ):
                 attr = prim.GetAttribute(attr_name)
                 if attr and "position" in attr_name:
-                    attr.Set(angle)
+                    attr.Set(usd_value)
                 elif attr and "velocity" in attr_name:
                     attr.Set(0.0)
 
         updated += 1
+
+    # Viewport meshes only move if link Xforms update (PhysX Play is unsafe here).
+    try:
+        from common.kinematics import apply_kinematic_pose
+
+        n_links = apply_kinematic_pose(prim_path, joint_targets)
+        if not quiet:
+            log(f"Kinematic pose links={n_links}")
+    except Exception as e:
+        # Always surface — silent FK failure looks like "ROS works but arm frozen".
+        log(f"Kinematic pose failed: {e}")
 
     if not quiet:
         log(f"Joint targets applied: {updated}/{len(joint_targets)}")

@@ -16,6 +16,10 @@ export OMNI_SERVER="${OMNI_SERVER:-https://omniverse-content-production.s3-us-we
 export VGL_DISPLAY="${VGL_DISPLAY:-egl}"
 export NVIDIA_DRIVER_CAPABILITIES="${NVIDIA_DRIVER_CAPABILITIES:-all,graphics,utility,compute,display,video}"
 
+# Required for isaacsim.ros2.bridge (python.sh does not source setup_ros_env.sh).
+# shellcheck source=/dev/null
+source "${ROOT}/scripts/setup_isaac_ros_env.sh"
+
 chmod a+rw /dev/dri/card* /dev/dri/renderD* 2>/dev/null || true
 if [[ ! -e /dev/dri/renderD128 && -e /dev/dri/renderD130 ]]; then
   ln -sf /dev/dri/renderD130 /dev/dri/renderD128 || true

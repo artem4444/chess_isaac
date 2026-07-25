@@ -37,7 +37,7 @@ ALL_DOF_JOINT_NAMES = ARM_JOINT_NAMES + GRIPPER_JOINT_NAMES
 # Command file polled by the Isaac world (no ROS required)
 JOINT_CMD_FILE = Path(os.environ.get("PIPER_JOINT_CMD_FILE", "/tmp/piper_joint_commands.json"))
 
-# ROS 2 topic names (optional / unused while bridge is broken on this host)
+# ROS 2 topics for isaacsim.ros2.bridge ↔ topic_based_ros2_control
 JOINT_COMMANDS_TOPIC = "isaac_joint_commands"
 JOINT_STATES_TOPIC = "isaac_joint_states"
 

@@ -163,7 +163,8 @@ def setup_world(
         raise RuntimeError("URDFCreateImportConfig failed")
 
     import_config.merge_fixed_joints = False
-    import_config.convex_decomp = True
+    # Convex decomp + Play crashes PhysX on this host; keep collisions simple.
+    import_config.convex_decomp = False
     import_config.import_inertia_tensor = True
     import_config.set_fix_base(True)
     import_config.set_make_default_prim(False)
@@ -311,9 +312,18 @@ def setup_ros_bridge(simulation_app: Any, piper_path: str) -> str:
     return graph_path
 
 
+def tick_ros_bridge(graph_path: str = "/ActionGraph") -> None:
+    """Fire OnImpulseEvent so Publish/Subscribe JointState run this frame."""
+    import omni.graph.core as og
+
+    attr = f"{graph_path}/OnImpulseEvent.state:enableImpulse"
+    og.Controller.set(og.Controller.attribute(attr), True)
+
+
 def tick_ros_bridge_and_apply_commands(piper_path: str) -> None:
-    """Deprecated ROS path — kept as no-op stub for old imports."""
-    return
+    """Backward-compatible alias: tick the ROS Action Graph only."""
+    del piper_path  # unused; ArticulationController applies commands in-graph
+    tick_ros_bridge()
 
 
 def poll_joint_command_file(piper_path: str, last_seq: int = -1) -> int:
