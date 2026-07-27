@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import tempfile
 from pathlib import Path
 from typing import Any, Optional
 
@@ -118,7 +119,6 @@ def setup_world(
         dict with keys: stage, piper_path, chess_path
     """
     import numpy as np
-    import omni.kit.commands
     import omni.usd
     from isaacsim.core.utils import extensions, viewports
     from isaacsim.core.utils.stage import add_reference_to_stage
@@ -139,7 +139,13 @@ def setup_world(
     stage.SetDefaultPrim(stage.GetPrimAtPath("/World"))
 
     dome = UsdLux.DomeLight.Define(stage, Sdf.Path("/World/DomeLight"))
-    dome.CreateIntensityAttr(1000.0)
+    dome.CreateIntensityAttr(2500.0)
+    distant = UsdLux.DistantLight.Define(stage, Sdf.Path("/World/DistantLight"))
+    distant.CreateIntensityAttr(3000.0)
+    distant.CreateAngleAttr(1.0)
+    dx = UsdGeom.Xformable(distant.GetPrim())
+    dx.ClearXformOpOrder()
+    dx.AddRotateXYZOp().Set(Gf.Vec3f(-45.0, 30.0, 0.0))
 
     if not stage.GetPrimAtPath("/physicsScene"):
         scene = UsdPhysics.Scene.Define(stage, Sdf.Path("/physicsScene"))
@@ -158,43 +164,88 @@ def setup_world(
     simulation_app.update()
 
     log("Importing Piper URDF...")
-    status, import_config = omni.kit.commands.execute("URDFCreateImportConfig")
-    if not status:
-        raise RuntimeError("URDFCreateImportConfig failed")
+    usd_cache = Path(tempfile.mkdtemp(prefix="piper_urdf_"))
+    from isaacsim.asset.importer.urdf import URDFImporter, URDFImporterConfig
 
-    import_config.merge_fixed_joints = False
-    # Convex decomp + Play crashes PhysX on this host; keep collisions simple.
-    import_config.convex_decomp = False
-    import_config.import_inertia_tensor = True
-    import_config.set_fix_base(True)
-    import_config.set_make_default_prim(False)
-    import_config.create_physics_scene = False
-    import_config.distance_scale = 1.0
-    try:
-        import_config.set_self_collision(False)
-    except Exception:
-        pass
-    import_config.set_default_drive_type(1)
-    import_config.set_default_drive_strength(JOINT_STIFFNESS)
-    import_config.set_default_position_drive_damping(JOINT_DAMPING)
-
-    result, piper_path = omni.kit.commands.execute(
-        "URDFParseAndImportFile",
+    import_config = URDFImporterConfig(
         urdf_path=str(urdf_path),
-        import_config=import_config,
-        get_articulation_root=False,
+        usd_path=str(usd_cache),
+        fix_base=True,
+        merge_fixed_joints=False,
+        collision_from_visuals=False,
+        collision_type="Convex Hull",
+        allow_self_collision=False,
+        joint_target_type="position",
+        override_joint_stiffness=JOINT_STIFFNESS,
+        override_joint_damping=JOINT_DAMPING,
+        run_asset_transformer=False,
     )
+    output_usd = URDFImporter(import_config).import_urdf()
+    log(f"Piper USD generated: {output_usd}")
+    add_reference_to_stage(str(output_usd), PIPER_PRIM_PATH)
     simulation_app.update()
-    log(f"Piper import result={result} path={piper_path}")
-    if not result or not piper_path:
-        raise RuntimeError(f"Piper URDF import failed: {urdf_path}")
+    piper_path = PIPER_PRIM_PATH
+    if not stage.GetPrimAtPath(piper_path).IsValid():
+        raise RuntimeError(f"Piper prim missing after URDF import: {piper_path}")
 
-    # Keep importer path (usually /World/piper). Do not MovePrim.
+    from pxr import Sdf, Usd
+
+    # Flatten the URDF reference into the stage so FK xform overrides reliably
+    # update the viewport (pure references can keep fighting our matrix ops).
+    try:
+        import omni.kit.commands
+
+        omni.kit.commands.execute("FlattenPrims", paths=[PIPER_PRIM_PATH])
+        simulation_app.update()
+        log(f"Flattened {PIPER_PRIM_PATH} for editable FK posing")
+    except Exception as e:
+        # Fallback: copy specs from the generated USD into the live stage.
+        try:
+            src = Usd.Stage.Open(str(output_usd))
+            src_root = src.GetDefaultPrim()
+            if src_root is None:
+                for p in src.Traverse():
+                    if p.GetPath().pathString.count("/") == 1:
+                        src_root = p
+                        break
+            if src_root is not None:
+                stage.RemovePrim(PIPER_PRIM_PATH)
+                Sdf.CopySpec(
+                    src.GetRootLayer(),
+                    src_root.GetPath(),
+                    stage.GetRootLayer(),
+                    Sdf.Path(PIPER_PRIM_PATH),
+                )
+                simulation_app.update()
+                log(f"Copied Piper USD into stage (flatten failed: {e})")
+            else:
+                log(f"WARNING: could not flatten/copy Piper ({e}); FK may not show in viewport")
+        except Exception as e2:
+            log(f"WARNING: Piper flatten/copy failed ({e} / {e2}); FK may not show in viewport")
+
+    # Keep importer path. Prefer additive translate so referenced asset xforms stay intact.
     piper_prim = stage.GetPrimAtPath(piper_path)
     piper_xf = UsdGeom.Xformable(piper_prim)
-    piper_xf.ClearXformOpOrder()
-    piper_xf.AddTranslateOp().Set(Gf.Vec3d(0.0, 0.0, 0.0))
-    piper_xf.AddRotateZOp().Set(0.0)
+    try:
+        piper_xf.AddTranslateOp().Set(Gf.Vec3d(0.0, 0.0, 0.0))
+    except Exception:
+        piper_xf.ClearXformOpOrder()
+        piper_xf.AddTranslateOp().Set(Gf.Vec3d(0.0, 0.0, 0.0))
+        piper_xf.AddRotateZOp().Set(0.0)
+
+    # Make sure imageables under Piper are visible.
+    piper_prim = stage.GetPrimAtPath(piper_path)
+    for prim in Usd.PrimRange(piper_prim):
+        if prim.IsA(UsdGeom.Imageable):
+            img = UsdGeom.Imageable(prim)
+            try:
+                img.MakeVisible()
+            except Exception:
+                pass
+    simulation_app.update()
+    # Log mesh count so visibility issues are obvious in the world log.
+    mesh_n = sum(1 for p in Usd.PrimRange(piper_prim) if p.IsA(UsdGeom.Mesh))
+    log(f"Piper meshes under {piper_path}: {mesh_n}")
 
     if chess == "open":
         if not CHESS_USD.is_file():
@@ -219,10 +270,19 @@ def setup_world(
     )
 
     viewports.set_camera_view(
-        eye=np.array([1.1, -0.9, 0.8]),
-        target=np.array([0.25, 0.0, 0.1]),
+        eye=np.array([1.2, -1.0, 0.9]),
+        target=np.array([0.25, 0.0, 0.15]),
     )
     simulation_app.update()
+    # Re-apply camera a few frames later — Kit sometimes resets viewport on first draw.
+    for _ in range(5):
+        simulation_app.update()
+    viewports.set_camera_view(
+        eye=np.array([1.2, -1.0, 0.9]),
+        target=np.array([0.25, 0.0, 0.15]),
+    )
+    simulation_app.update()
+    log("Camera framed on Piper + chessboard")
 
     if save_path:
         save_path = Path(save_path)
@@ -250,8 +310,9 @@ def setup_ros_bridge(simulation_app: Any, piper_path: str) -> str:
     import usdrt.Sdf
     from isaacsim.core.utils import extensions
 
-    log("Enabling isaacsim.ros2.bridge...")
-    extensions.enable_extension("isaacsim.ros2.bridge")
+    log("Enabling isaacsim.ros2 bridge stack...")
+    for ext in ("isaacsim.ros2.core", "isaacsim.ros2.bridge"):
+        extensions.enable_extension(ext)
     simulation_app.update()
 
     graph_path = "/ActionGraph"

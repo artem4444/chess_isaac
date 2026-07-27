@@ -37,11 +37,12 @@ def _with_gripper_mimic(targets: dict[str, float]) -> dict[str, float]:
 def enable_ros2_bridge(simulation_app: Any) -> None:
     from isaacsim.core.utils import extensions
 
-    log("Enabling isaacsim.ros2.bridge...")
-    extensions.enable_extension("isaacsim.ros2.bridge")
+    for ext in ("isaacsim.ros2.core", "isaacsim.ros2.bridge"):
+        log(f"Enabling {ext}...")
+        extensions.enable_extension(ext)
     for _ in range(10):
         simulation_app.update()
-    log("isaacsim.ros2.bridge enabled")
+    log("isaacsim.ros2 bridge stack enabled")
 
 
 def read_joint_positions(prim_path: str, names: Sequence[str]) -> dict[str, float]:
@@ -139,9 +140,14 @@ class RosJointBridge:
 
     def publish_states(self) -> None:
         positions = read_joint_positions(self.piper_path, self.joint_names)
-        # If USD has no state yet, fall back to last command or zeros
-        if not positions and self._last_cmd:
-            positions = {n: self._last_cmd.get(n, 0.0) for n in self.joint_names}
+        # Prefer last commanded pose when available — USD JointStateAPI often lags
+        # behind apply_joint_targets, and TopicBasedSystem needs consistent feedback.
+        if self._last_cmd:
+            for n in self.joint_names:
+                if n in self._last_cmd:
+                    positions[n] = float(self._last_cmd[n])
+        elif not positions:
+            positions = {n: 0.0 for n in self.joint_names}
         names = [n for n in self.joint_names if n in positions] or list(self.joint_names)
         msg = self._JointState()
         msg.header.stamp = self._node.get_clock().now().to_msg()

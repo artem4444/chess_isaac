@@ -61,7 +61,7 @@ def parse_args() -> argparse.Namespace:
 
 def _check_ros_env() -> None:
     lib = os.environ.get("LD_LIBRARY_PATH", "")
-    if "isaacsim.ros2.bridge" not in lib and not os.environ.get("ROS_DISTRO"):
+    if "isaacsim.ros2.core" not in lib and "isaacsim.ros2.bridge" not in lib and not os.environ.get("ROS_DISTRO"):
         log(
             "WARNING: Isaac ROS env may be unset. Source scripts/setup_isaac_ros_env.sh "
             "before launch (launch_world.sh does this)."
@@ -164,7 +164,7 @@ def main() -> int:
             pass
         log(f"Polling joint commands from {JOINT_CMD_FILE}")
         log("Control (other terminal — does not kill this process):")
-        log("  python3 /workspace/projects/piper_chess/control/publish_joint_commands.py --wave")
+        log("  python3 /workspace/project/chess_isaac/control/publish_joint_commands.py --wave")
     else:
         log("ROS2 mode: /isaac_joint_commands → USD targets → /isaac_joint_states")
         log("Ready for topic_based_ros2_control")

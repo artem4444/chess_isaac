@@ -27,7 +27,7 @@ def note(msg: str) -> None:
 
 note(f"ROS_DISTRO={os.environ.get('ROS_DISTRO')}")
 note(f"RMW={os.environ.get('RMW_IMPLEMENTATION')}")
-note(f"LD has bridge={'isaacsim.ros2.bridge' in os.environ.get('LD_LIBRARY_PATH', '')}")
+note(f"LD has ros2_core={'isaacsim.ros2.core' in os.environ.get('LD_LIBRARY_PATH', '')}")
 
 try:
     from isaacsim import SimulationApp
@@ -37,9 +37,10 @@ try:
 
     from isaacsim.core.utils import extensions
 
-    note("Enabling isaacsim.ros2.bridge...")
-    ok = extensions.enable_extension("isaacsim.ros2.bridge")
-    note(f"enable_extension returned: {ok}")
+    for ext in ("isaacsim.ros2.core", "isaacsim.ros2.bridge"):
+        note(f"Enabling {ext}...")
+        ok = extensions.enable_extension(ext)
+        note(f"enable_extension({ext}) returned: {ok}")
     for _ in range(30):
         app.update()
 
@@ -86,7 +87,8 @@ except Exception:
 PY
 
 # Avoid leftover Kit instances fighting for GPU
-mapfile -t KIT_PIDS < <(pgrep -f '/isaac-sim/kit/python/bin/python3' || true)
+ISAAC_SIM_ROOT="${ISAAC_SIM_ROOT:-/workspace/isaacsim}"
+mapfile -t KIT_PIDS < <(pgrep -f "${ISAAC_SIM_ROOT}/kit/python/bin/python3" || true)
 if ((${#KIT_PIDS[@]})); then
   echo "Killing Kit: ${KIT_PIDS[*]}"
   kill -9 "${KIT_PIDS[@]}" 2>/dev/null || true
@@ -95,7 +97,7 @@ fi
 
 echo "Running ROS2 bridge smoke test..."
 set +e
-/isaac-sim/python.sh "$SMOKE_PY" >"$LOG" 2>&1
+"${ISAAC_SIM_ROOT}/python.sh" "$SMOKE_PY" >"$LOG" 2>&1
 status=$?
 set -e
 

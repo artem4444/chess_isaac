@@ -67,20 +67,14 @@ def _gf_matrix_to_T(m) -> np.ndarray:
 
 
 def _T_to_gf_matrix(T: np.ndarray):
-    """Column-vector 4x4 → Gf.Matrix4d (row-vector via transpose)."""
+    """Column-vector 4x4 → Gf.Matrix4d (row-vector via transpose).
+
+    Preserves scale/shear in the linear block — do NOT SVD-orthogonalize,
+    or mesh scale from the URDF importer is destroyed and the arm looks frozen.
+    """
     from pxr import Gf
 
-    R = np.asarray(T, dtype=float)[:3, :3].copy()
-    t = np.asarray(T, dtype=float)[:3, 3].copy()
-    u, _, vt = np.linalg.svd(R)
-    R = u @ vt
-    if np.linalg.det(R) < 0:
-        u[:, -1] *= -1
-        R = u @ vt
-    col = np.eye(4)
-    col[:3, :3] = R
-    col[:3, 3] = t
-    M = col.T
+    M = np.asarray(T, dtype=float).T  # column → row for Gf
     return Gf.Matrix4d(
         float(M[0, 0]), float(M[0, 1]), float(M[0, 2]), float(M[0, 3]),
         float(M[1, 0]), float(M[1, 1]), float(M[1, 2]), float(M[1, 3]),
@@ -226,19 +220,20 @@ class KinematicPoser:
         )
 
     def _write_local_T(self, link: str, T: np.ndarray) -> None:
-        from pxr import UsdGeom
+        """Author a single matrix xform on the root layer (override URDF reference)."""
+        from pxr import Usd, UsdGeom
 
         prim = self._link_prims.get(link)
         if prim is None:
             return
-        xf = UsdGeom.Xformable(prim)
-        for attr in list(prim.GetAttributes()):
-            name = attr.GetName()
-            if name.startswith("xformOp:") or name == "xformOpOrder":
-                prim.RemoveProperty(name)
-        xf.ClearXformOpOrder()
-        op = xf.AddTransformOp(UsdGeom.XformOp.PrecisionDouble)
-        op.Set(_T_to_gf_matrix(T))
+        stage = prim.GetStage()
+        # Referenced Piper USD: write overs on the stage root layer so viewport sees them.
+        with Usd.EditContext(stage, stage.GetEditTarget().GetLayer()):
+            xf = UsdGeom.Xformable(prim)
+            # MakeMatrixXform clears prior ops and installs one transformOp — required so
+            # opinions from the URDF reference do not keep fighting our FK.
+            op = xf.MakeMatrixXform()
+            op.Set(_T_to_gf_matrix(T))
 
     def apply(self, joint_targets: Dict[str, float]) -> int:
         if not self._ready:
@@ -256,6 +251,23 @@ class KinematicPoser:
                     continue
                 q = float(qmap.get(j.name, 0.0)) if j.joint_type != "fixed" else 0.0
                 self._write_local_T(j.child, T_rest @ _joint_motion(j, q))
+            if any(abs(float(v)) > 0.05 for v in qmap.values()):
+                tip = self._link_prims.get("link6") or self._link_prims.get("link5")
+                tip_xyz = "?"
+                if tip is not None:
+                    from pxr import Usd, UsdGeom
+
+                    w = UsdGeom.Xformable(tip).ComputeLocalToWorldTransform(Usd.TimeCode.Default())
+                    tip_xyz = f"({float(w[3][0]):.3f},{float(w[3][1]):.3f},{float(w[3][2]):.3f})"
+                sample = {k: round(float(qmap[k]), 3) for k in ("joint1", "joint2", "joint3") if k in qmap}
+                # Log first motion and whenever tip jumps (proves viewport FK is updating).
+                tip_key = tip_xyz
+                if not self._logged_motion or tip_key != getattr(self, "_last_tip_log", None):
+                    if not self._logged_motion or abs(float(qmap.get("joint2", 0.0)) - getattr(self, "_last_j2_log", 0.0)) > 0.15:
+                        log(f"nested FK applied sample={sample} link6_world={tip_xyz}")
+                        self._last_tip_log = tip_key
+                        self._last_j2_log = float(qmap.get("joint2", 0.0))
+                        self._logged_motion = True
             return len(self._rest_local)
 
         # Flat: all link xforms are relative to robot root — rebuild chain.

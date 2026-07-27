@@ -4,7 +4,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-ISAAC_SIM_ROOT="${ISAAC_SIM_ROOT:-/isaac-sim}"
+ISAAC_SIM_ROOT="${ISAAC_SIM_ROOT:-/workspace/isaacsim}"
 
 # shellcheck source=/dev/null
 source "${ROOT}/scripts/setup_isaac_ros_env.sh"
@@ -13,8 +13,8 @@ export PYTHONPATH="${PYTHONPATH:-}"
 # shellcheck source=/dev/null
 source "${ISAAC_SIM_ROOT}/setup_python_env.sh"
 
-BRIDGE="${ISAAC_SIM_ROOT}/exts/isaacsim.ros2.bridge"
-export PYTHONPATH="${BRIDGE}/${ROS_DISTRO}/rclpy${PYTHONPATH:+:$PYTHONPATH}"
+ROS_CORE="${ISAAC_SIM_ROOT}/exts/isaacsim.ros2.core"
+export PYTHONPATH="${ROS_CORE}/${ROS_DISTRO}/rclpy${PYTHONPATH:+:$PYTHONPATH}"
 export PYTHONUNBUFFERED=1
 # LD_LIBRARY_PATH similarly may be extended by setup_python_env
 export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-}"
