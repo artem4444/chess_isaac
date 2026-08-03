@@ -12,6 +12,8 @@ from common.paths import (
     BOARD_CENTER_Y,
     BOARD_HALF_M,
     BOARD_THICKNESS,
+    CHESS_PIECE_NATIVE_SQUARE_M,
+    CHESS_PIECE_USDS,
     CHESS_PRIM_PATH,
     CHESS_USD,
     GROUND_PATH,
@@ -41,7 +43,12 @@ def ensure_relative_urdf() -> Path:
 
 
 def add_simple_chess(stage, parent_path: str = CHESS_PRIM_PATH) -> None:
-    from pxr import Gf, Sdf, UsdGeom
+    """Procedural board squares + OpenChessSet Staunton piece meshes.
+
+    Board layout is unchanged (50 mm squares, white on −X / near the arm, black on +X).
+    Files run a→h along +Y (col 0…7), matching MTC square poses (e.g. d2).
+    """
+    from pxr import Gf, Sdf, Usd, UsdGeom, UsdShade
 
     root = stage.DefinePrim(parent_path, "Xform")
     xf = UsdGeom.Xformable(root)
@@ -61,6 +68,7 @@ def add_simple_chess(stage, parent_path: str = CHESS_PRIM_PATH) -> None:
         cx.AddScaleOp().Set(Gf.Vec3f(*scale))
         cube.CreateDisplayColorAttr([Gf.Vec3f(*color)])
 
+    # --- board only (unchanged) ---
     for row in range(8):
         for col in range(8):
             is_dark = (row + col) % 2 == 1
@@ -73,37 +81,138 @@ def add_simple_chess(stage, parent_path: str = CHESS_PRIM_PATH) -> None:
                 dark if is_dark else light,
             )
 
+    # --- realistic pieces (OpenChessSet) ---
+    piece_scale = SQUARE / CHESS_PIECE_NATIVE_SQUARE_M
+    for kind, usd_path in CHESS_PIECE_USDS.items():
+        if not usd_path.is_file():
+            raise FileNotFoundError(f"Missing chess piece USD ({kind}): {usd_path}")
+
+    # King/Queen MaterialX uses subsurface scattering that Isaac often shades as the
+    # opposite / muddy color. Rebind those two to UsdPreviewSurface + base-color maps.
+    stage.DefinePrim(f"{parent_path}/Looks", "Scope")
+    preview_mats: dict[tuple[str, bool], UsdShade.Material] = {}
+    piece_albedo = {
+        "king": (
+            CHESS_PIECE_USDS["king"].parent / "tex" / "king_white_base_color.jpg",
+            CHESS_PIECE_USDS["king"].parent / "tex" / "king_black_base_color.jpg",
+        ),
+        "queen": (
+            CHESS_PIECE_USDS["queen"].parent / "tex" / "queen_white_base_color.jpg",
+            CHESS_PIECE_USDS["queen"].parent / "tex" / "queen_black_base_color.jpg",
+        ),
+    }
+
+    def preview_material(kind: str, white: bool) -> UsdShade.Material:
+        key = (kind, white)
+        if key in preview_mats:
+            return preview_mats[key]
+        side = "W" if white else "B"
+        mat_path = f"{parent_path}/Looks/M_{kind}_{side}"
+        material = UsdShade.Material.Define(stage, mat_path)
+        shader = UsdShade.Shader.Define(stage, f"{mat_path}/PreviewSurface")
+        shader.CreateIdAttr("UsdPreviewSurface")
+        shader.CreateInput("roughness", Sdf.ValueTypeNames.Float).Set(0.45)
+        shader.CreateInput("metallic", Sdf.ValueTypeNames.Float).Set(0.0)
+
+        tex_path = piece_albedo[kind][0 if white else 1]
+        if tex_path.is_file():
+            tex = UsdShade.Shader.Define(stage, f"{mat_path}/AlbedoTex")
+            tex.CreateIdAttr("UsdUVTexture")
+            tex.CreateInput("file", Sdf.ValueTypeNames.Asset).Set(str(tex_path))
+            tex.CreateInput("sourceColorSpace", Sdf.ValueTypeNames.Token).Set("sRGB")
+            tex.CreateOutput("rgb", Sdf.ValueTypeNames.Float3)
+            shader.CreateInput("diffuseColor", Sdf.ValueTypeNames.Color3f).ConnectToSource(
+                tex.ConnectableAPI(), "rgb"
+            )
+        else:
+            rgb = Gf.Vec3f(0.93, 0.90, 0.82) if white else Gf.Vec3f(0.06, 0.06, 0.06)
+            shader.CreateInput("diffuseColor", Sdf.ValueTypeNames.Color3f).Set(rgb)
+
+        material.CreateSurfaceOutput().ConnectToSource(shader.ConnectableAPI(), "surface")
+        preview_mats[key] = material
+        return material
+
+    def bind_preview_color(piece_prim, kind: str, *, white: bool) -> None:
+        material = preview_material(kind, white)
+        for child in Usd.PrimRange(piece_prim):
+            if child.GetName() != "Render" and not child.IsA(UsdGeom.Mesh):
+                continue
+            api = UsdShade.MaterialBindingAPI.Apply(child)
+            api.Bind(material, UsdShade.Tokens.strongerThanDescendants)
+
     white_back = -3.5 * SQUARE
     white_pawn = -2.5 * SQUARE
     black_pawn = 2.5 * SQUARE
     black_back = 3.5 * SQUARE
     back_order = ["rook", "knight", "bishop", "queen", "king", "bishop", "knight", "rook"]
-    heights = {
-        "pawn": 0.035,
-        "rook": 0.045,
-        "knight": 0.045,
-        "bishop": 0.05,
-        "queen": 0.055,
-        "king": 0.06,
-    }
-    white_c = (0.95, 0.95, 0.92)
-    black_c = (0.12, 0.12, 0.12)
 
-    def place_row(kind_row, x_row, color, prefix):
+    def place_piece(kind: str, prim_path: str, x_row: float, y: float, *, white: bool) -> None:
+        """Instance a Y-up piece mesh onto the Z-up board square center."""
+        usd_path = CHESS_PIECE_USDS[kind]
+        prim = stage.DefinePrim(prim_path, "Xform")
+        prim.GetReferences().AddReference(str(usd_path))
+        vset = prim.GetVariantSet("shadingVariant")
+        selection = "White" if white else "Black"
+        if vset:
+            vset.SetVariantSelection(selection)
+        # Also author on the root layer (same form as OpenChessSet chess_set.usda).
+        prim_spec = stage.GetRootLayer().GetPrimAtPath(prim.GetPath())
+        if prim_spec is not None:
+            prim_spec.variantSelections["shadingVariant"] = selection
+
+        # Knight mesh faces +X in asset space; after RotateX(90) that is board +X.
+        # White (near arm, −X ranks) faces black (+X); black faces white (−X).
+        yaw_deg = 0.0 if white else 180.0
+        px = UsdGeom.Xformable(prim)
+        px.ClearXformOpOrder()
+        # Local→parent: scale, stand up (Y→Z), yaw, then translate onto square.
+        # Translate Z starts at 0 so the local bbox min-Z is mesh-only; then snap to board top.
+        t_op = px.AddTranslateOp()
+        t_op.Set(Gf.Vec3d(x_row, y, 0.0))
+        px.AddRotateZOp().Set(yaw_deg)
+        px.AddRotateXOp().Set(90.0)
+        px.AddScaleOp().Set(Gf.Vec3f(piece_scale, piece_scale, piece_scale))
+
+        bbox_cache = UsdGeom.BBoxCache(Usd.TimeCode.Default(), [UsdGeom.Tokens.default_])
+        bound = bbox_cache.ComputeLocalBound(prim)
+        if bound.GetRange().IsEmpty():
+            # Payload not resolved yet — use authored Y-up extents min (becomes Z after Rx90).
+            extents = {
+                "pawn": 0.014926995,
+                "rook": 0.0008221504,
+                "knight": 0.01870833,
+                "bishop": 0.018705152,
+                "queen": 0.018983757,
+                "king": 0.006083087,
+            }
+            z_min = piece_scale * extents[kind]
+        else:
+            z_min = bound.GetRange().GetMin()[2]
+        t_op.Set(Gf.Vec3d(x_row, y, BOARD_THICKNESS - z_min))
+
+        if kind in ("king", "queen"):
+            bind_preview_color(prim, kind, white=white)
+
+    def place_row(kind_row, x_row, *, white: bool, prefix: str) -> None:
         for col, kind in enumerate(kind_row):
             y = origin + (col + 0.5) * SQUARE
-            h = heights[kind]
-            make_cube(
+            place_piece(
+                kind,
                 f"{parent_path}/{prefix}_{kind}_{col}",
-                (x_row, y, BOARD_THICKNESS + h * 0.5),
-                (SQUARE * 0.45, SQUARE * 0.45, h),
-                color,
+                x_row,
+                y,
+                white=white,
             )
 
-    place_row(back_order, white_back, white_c, "W")
-    place_row(["pawn"] * 8, white_pawn, white_c, "Wp")
-    place_row(["pawn"] * 8, black_pawn, black_c, "Bp")
-    place_row(back_order, black_back, black_c, "B")
+    place_row(back_order, white_back, white=True, prefix="W")
+    place_row(["pawn"] * 8, white_pawn, white=True, prefix="Wp")
+    place_row(["pawn"] * 8, black_pawn, white=False, prefix="Bp")
+    place_row(back_order, black_back, white=False, prefix="B")
+    log(
+        f"OpenChessSet pieces on procedural board "
+        f"(scale={piece_scale:.3f}, white@−X near arm, black@+X; "
+        f"king/queen use opaque preview materials)"
+    )
 
 
 def ensure_physx_articulation(simulation_app: Any, robot_root: str) -> str:
@@ -315,25 +424,18 @@ def setup_world(
     log(f"Piper meshes under {piper_path}: {mesh_n}")
 
     if chess == "open":
-        # ASWF Open Chess Set (standard Staunton-style USD/MaterialX pieces).
-        # Asset is Y-up, ~62.5 mm squares (~0.5 m playing area). Rotate to Z-up,
-        # align white toward the arm (−X), and scale to our 50 mm / 0.40 m board.
         if not CHESS_USD.is_file():
             raise FileNotFoundError(f"Missing chess USD: {CHESS_USD}")
-        open_square_m = 0.0625
-        scale = SQUARE / open_square_m
-        log(f"Loading OpenChessSet: {CHESS_USD} (scale={scale:.4f})")
+        log(f"Loading OpenChessSet: {CHESS_USD}")
         add_reference_to_stage(str(CHESS_USD), CHESS_PRIM_PATH)
         simulation_app.update()
         chess_prim = stage.GetPrimAtPath(CHESS_PRIM_PATH)
         cx = UsdGeom.Xformable(chess_prim)
         cx.ClearXformOpOrder()
         cx.AddTranslateOp().Set(Gf.Vec3d(BOARD_CENTER_X, BOARD_CENTER_Y, 0.0))
-        cx.AddRotateXOp().Set(90.0)   # Y-up → Z-up
-        cx.AddRotateZOp().Set(90.0)   # white ranks → −X (toward Piper)
-        cx.AddScaleOp().Set(Gf.Vec3f(scale, scale, scale))
+        cx.AddRotateXOp().Set(90.0)
     else:
-        log("Building simple chessboard + pieces...")
+        log("Building procedural chessboard + OpenChessSet piece meshes...")
         add_simple_chess(stage, CHESS_PRIM_PATH)
     simulation_app.update()
 

@@ -11,6 +11,18 @@ PIPER_DESC = PROJECT_ROOT / "assets" / "piper" / "piper_description"
 PIPER_URDF = PIPER_DESC / "urdf" / "piper_description.urdf"
 PIPER_URDF_REL = PIPER_DESC / "urdf" / "piper_description_relmeshes.urdf"
 CHESS_USD = PROJECT_ROOT / "assets" / "chess" / "OpenChessSet" / "chess_set.usda"
+CHESS_PIECE_DIR = PROJECT_ROOT / "assets" / "chess" / "OpenChessSet" / "assets"
+# Per-piece USD (Y-up Staunton meshes with White/Black shadingVariant).
+CHESS_PIECE_USDS = {
+    "pawn": CHESS_PIECE_DIR / "Pawn" / "Pawn.usd",
+    "rook": CHESS_PIECE_DIR / "Rook" / "Rook.usd",
+    "knight": CHESS_PIECE_DIR / "Knight" / "Knight.usd",
+    "bishop": CHESS_PIECE_DIR / "Bishop" / "Bishop.usd",
+    "queen": CHESS_PIECE_DIR / "Queen" / "Queen.usd",
+    "king": CHESS_PIECE_DIR / "King" / "King.usd",
+}
+# OpenChessSet is authored for ~62.5 mm squares; scale to our 50 mm board.
+CHESS_PIECE_NATIVE_SQUARE_M = 0.0625
 DEFAULT_WORLD_USD = PROJECT_ROOT / "worlds" / "piper_chess_world.usd"
 
 # Stage prims (URDF importer names the robot after <robot name="piper">)

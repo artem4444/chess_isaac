@@ -41,12 +41,7 @@ from common.scene import (  # noqa: E402
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Build PiPER chess Isaac Sim world")
     p.add_argument("--headless", action="store_true")
-    p.add_argument(
-        "--chess",
-        choices=("simple", "open"),
-        default="open",
-        help="Chess visuals: open=ASWF OpenChessSet (realistic), simple=cube placeholders",
-    )
+    p.add_argument("--chess", choices=("simple", "open"), default="simple")
     p.add_argument(
         "--save",
         type=str,

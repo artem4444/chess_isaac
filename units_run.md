@@ -8,7 +8,6 @@ Each block below is self-contained (common env first). Copy-paste into a fresh s
 
 Wait until the log shows `Ready for topic_based_ros2_control`.
 Window title: **Isaac Sim Python 6.0.1**. PhysX Play is started by `--physics` (keep timeline playing).
-Default chess visuals: **OpenChessSet** (realistic Staunton pieces). Override with `--chess simple` for cubes.
 
 ```bash
 source /opt/ros/humble/setup.bash
@@ -19,26 +18,6 @@ export ROS_DOMAIN_ID=0 RMW_IMPLEMENTATION=rmw_fastrtps_cpp
 tail -f /tmp/piper_chess_world.log
 ```
 
-### T0 restart — clean Isaac (no leftover Kit/PhysX)
-
-Ctrl-C the current Isaac terminal first, then force-clear leftovers and relaunch. Only one Kit instance at a time. Do **not** press Play after restart — `--physics` starts the timeline.
-
-```bash
-pkill -9 -f '/workspace/isaacsim/kit/python/bin/python3 .*/build_world\.py' 2>/dev/null || true
-pkill -9 -f '/tmp/piper_chess_runtime/worlds/build_world\.py' 2>/dev/null || true
-pkill -9 -f '/workspace/isaacsim/kit/kit ' 2>/dev/null || true
-pkill -9 -f '/workspace/isaacsim/isaac-sim\.sh' 2>/dev/null || true
-sleep 3
-pgrep -af 'isaacsim/kit|build_world\.py|isaac-sim\.sh' || echo 'Isaac clear'
-
-source /opt/ros/humble/setup.bash
-source /workspace/project/ros2-workspaces/multi_arm_ws/install/setup.bash
-export ROS_DOMAIN_ID=0 RMW_IMPLEMENTATION=rmw_fastrtps_cpp
-/workspace/project/chess_isaac/scripts/launch_world.sh --ros --physics
-tail -f /tmp/piper_chess_world.log
-```
-
-Wait for `Ready for topic_based_ros2_control`, then **restart T1** (`isaac_control`) so TopicBasedSystem reconnects. Leave T4/T6 alone unless they errored while Isaac was down.
 
 ## T1 — ros2_control (TopicBasedSystem + JointTrajectoryController)
 
@@ -108,3 +87,26 @@ source /workspace/project/ros2-workspaces/multi_arm_ws/install/setup.bash
 export ROS_DOMAIN_ID=0 RMW_IMPLEMENTATION=rmw_fastrtps_cpp
 ros2 launch multi_arm_bringup robot.launch.py robot:=piper_gripper mode:=mtc use_isaac:=true execute:=true
 ```
+
+
+
+# T0 restart — clean Isaac (no leftover Kit/PhysX)
+
+Ctrl-C the current Isaac terminal first, then force-clear leftovers and relaunch. Only one Kit instance at a time. Do **not** press Play after restart — `--physics` starts the timeline.
+
+```bash
+pkill -9 -f '/workspace/isaacsim/kit/python/bin/python3 .*/build_world\.py' 2>/dev/null || true
+pkill -9 -f '/tmp/piper_chess_runtime/worlds/build_world\.py' 2>/dev/null || true
+pkill -9 -f '/workspace/isaacsim/kit/kit ' 2>/dev/null || true
+pkill -9 -f '/workspace/isaacsim/isaac-sim\.sh' 2>/dev/null || true
+sleep 3
+pgrep -af 'isaacsim/kit|build_world\.py|isaac-sim\.sh' || echo 'Isaac clear'
+
+source /opt/ros/humble/setup.bash
+source /workspace/project/ros2-workspaces/multi_arm_ws/install/setup.bash
+export ROS_DOMAIN_ID=0 RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+/workspace/project/chess_isaac/scripts/launch_world.sh --ros --physics
+tail -f /tmp/piper_chess_world.log
+```
+
+Wait for `Ready for topic_based_ros2_control`, then **restart T1** (`isaac_control`) so TopicBasedSystem reconnects. Leave T4/T6 alone unless they errored while Isaac was down.
