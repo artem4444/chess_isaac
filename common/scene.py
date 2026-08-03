@@ -106,14 +106,74 @@ def add_simple_chess(stage, parent_path: str = CHESS_PRIM_PATH) -> None:
     place_row(back_order, black_back, black_c, "B")
 
 
+def ensure_physx_articulation(simulation_app: Any, robot_root: str) -> str:
+    """
+    Make the imported Piper reference a PhysX articulation OmniGraph can drive.
+
+    Isaac 6 URDF import puts ``PhysicsArticulationRootAPI`` on ``{root}/Geometry``.
+    OmniGraph ArticulationController / physx.tensors need a matching path (or the
+    fixed-base convention: API on ``Physics/root_joint``). Returns the prim path
+    to pass as ``robotPath`` / publish target.
+    """
+    import omni.usd
+    from pxr import PhysxSchema, Usd, UsdPhysics
+
+    stage = omni.usd.get_context().get_stage()
+    root = stage.GetPrimAtPath(robot_root)
+    if not root.IsValid():
+        raise RuntimeError(f"Robot root missing: {robot_root}")
+
+    geometry = stage.GetPrimAtPath(f"{robot_root}/Geometry")
+    root_joint = stage.GetPrimAtPath(f"{robot_root}/Physics/root_joint")
+
+    # Fixed-base PhysX convention: ArticulationRootAPI on the fixing joint.
+    if root_joint.IsValid():
+        if not root_joint.HasAPI(UsdPhysics.ArticulationRootAPI):
+            UsdPhysics.ArticulationRootAPI.Apply(root_joint)
+            log(f"Applied PhysicsArticulationRootAPI on {root_joint.GetPath()}")
+        try:
+            if not root_joint.HasAPI(PhysxSchema.PhysxArticulationAPI):
+                PhysxSchema.PhysxArticulationAPI.Apply(root_joint)
+                log(f"Applied PhysxArticulationAPI on {root_joint.GetPath()}")
+        except Exception as e:
+            log(f"PhysxArticulationAPI note: {e}")
+
+    # Also ensure Geometry keeps ArticulationRoot (importer default) + Physx API.
+    if geometry.IsValid():
+        if not geometry.HasAPI(UsdPhysics.ArticulationRootAPI):
+            UsdPhysics.ArticulationRootAPI.Apply(geometry)
+        try:
+            if not geometry.HasAPI(PhysxSchema.PhysxArticulationAPI):
+                PhysxSchema.PhysxArticulationAPI.Apply(geometry)
+        except Exception as e:
+            log(f"PhysxArticulationAPI on Geometry note: {e}")
+
+    # Prefer Geometry for OmniGraph robotPath — that is where links/joints hang.
+    art_path = str(geometry.GetPath()) if geometry.IsValid() else robot_root
+    # Discover any ArticulationRoot under the robot for logging.
+    roots = [
+        str(p.GetPath())
+        for p in Usd.PrimRange(root)
+        if p.HasAPI(UsdPhysics.ArticulationRootAPI)
+    ]
+    log(f"ArticulationRootAPI prims: {roots}; OmniGraph robotPath={art_path}")
+    for _ in range(3):
+        simulation_app.update()
+    return art_path
+
+
 def setup_world(
     simulation_app: Any,
     *,
     chess: str = "simple",
     save_path: Optional[Path] = None,
+    use_physics: bool = False,
 ) -> dict:
     """
     Build ground + Piper + chess into the open stage.
+
+    When ``use_physics`` is True, skip FlattenPrims / FK-oriented edits so the
+    URDF ArticulationRoot stays valid for PhysX + OmniGraph ArticulationController.
 
     Returns:
         dict with keys: stage, piper_path, chess_path
@@ -190,40 +250,47 @@ def setup_world(
 
     from pxr import Sdf, Usd
 
-    # Flatten the URDF reference into the stage so FK xform overrides reliably
-    # update the viewport (pure references can keep fighting our matrix ops).
-    try:
-        import omni.kit.commands
-
-        omni.kit.commands.execute("FlattenPrims", paths=[PIPER_PRIM_PATH])
-        simulation_app.update()
-        log(f"Flattened {PIPER_PRIM_PATH} for editable FK posing")
-    except Exception as e:
-        # Fallback: copy specs from the generated USD into the live stage.
+    articulation_path = PIPER_PRIM_PATH
+    if use_physics:
+        # Keep URDF reference. ArticulationRootAPI lives on .../Geometry (and for
+        # fixed-base PhysX we also apply it on Physics/root_joint).
+        log(f"Physics mode: leaving {PIPER_PRIM_PATH} as URDF reference (no FlattenPrims)")
+        articulation_path = ensure_physx_articulation(simulation_app, PIPER_PRIM_PATH)
+    else:
+        # Flatten so FK xform overrides reliably update the viewport.
         try:
-            src = Usd.Stage.Open(str(output_usd))
-            src_root = src.GetDefaultPrim()
-            if src_root is None:
-                for p in src.Traverse():
-                    if p.GetPath().pathString.count("/") == 1:
-                        src_root = p
-                        break
-            if src_root is not None:
-                stage.RemovePrim(PIPER_PRIM_PATH)
-                Sdf.CopySpec(
-                    src.GetRootLayer(),
-                    src_root.GetPath(),
-                    stage.GetRootLayer(),
-                    Sdf.Path(PIPER_PRIM_PATH),
-                )
-                simulation_app.update()
-                log(f"Copied Piper USD into stage (flatten failed: {e})")
-            else:
-                log(f"WARNING: could not flatten/copy Piper ({e}); FK may not show in viewport")
-        except Exception as e2:
-            log(f"WARNING: Piper flatten/copy failed ({e} / {e2}); FK may not show in viewport")
+            import omni.kit.commands
 
-    # Keep importer path. Prefer additive translate so referenced asset xforms stay intact.
+            omni.kit.commands.execute("FlattenPrims", paths=[PIPER_PRIM_PATH])
+            simulation_app.update()
+            log(f"Flattened {PIPER_PRIM_PATH} for editable FK posing")
+        except Exception as e:
+            # Fallback: copy specs from the generated USD into the live stage.
+            try:
+                src = Usd.Stage.Open(str(output_usd))
+                src_root = src.GetDefaultPrim()
+                if src_root is None:
+                    for p in src.Traverse():
+                        if p.GetPath().pathString.count("/") == 1:
+                            src_root = p
+                            break
+                if src_root is not None:
+                    stage.RemovePrim(PIPER_PRIM_PATH)
+                    Sdf.CopySpec(
+                        src.GetRootLayer(),
+                        src_root.GetPath(),
+                        stage.GetRootLayer(),
+                        Sdf.Path(PIPER_PRIM_PATH),
+                    )
+                    simulation_app.update()
+                    log(f"Copied Piper USD into stage (flatten failed: {e})")
+                else:
+                    log(f"WARNING: could not flatten/copy Piper ({e}); FK may not show in viewport")
+            except Exception as e2:
+                log(f"WARNING: Piper flatten/copy failed ({e} / {e2}); FK may not show in viewport")
+
+    # Transforms / visibility on the reference root (not Geometry scope).
+    piper_path = PIPER_PRIM_PATH
     piper_prim = stage.GetPrimAtPath(piper_path)
     piper_xf = UsdGeom.Xformable(piper_prim)
     try:
@@ -248,16 +315,23 @@ def setup_world(
     log(f"Piper meshes under {piper_path}: {mesh_n}")
 
     if chess == "open":
+        # ASWF Open Chess Set (standard Staunton-style USD/MaterialX pieces).
+        # Asset is Y-up, ~62.5 mm squares (~0.5 m playing area). Rotate to Z-up,
+        # align white toward the arm (−X), and scale to our 50 mm / 0.40 m board.
         if not CHESS_USD.is_file():
             raise FileNotFoundError(f"Missing chess USD: {CHESS_USD}")
-        log(f"Loading OpenChessSet: {CHESS_USD}")
+        open_square_m = 0.0625
+        scale = SQUARE / open_square_m
+        log(f"Loading OpenChessSet: {CHESS_USD} (scale={scale:.4f})")
         add_reference_to_stage(str(CHESS_USD), CHESS_PRIM_PATH)
         simulation_app.update()
         chess_prim = stage.GetPrimAtPath(CHESS_PRIM_PATH)
         cx = UsdGeom.Xformable(chess_prim)
         cx.ClearXformOpOrder()
         cx.AddTranslateOp().Set(Gf.Vec3d(BOARD_CENTER_X, BOARD_CENTER_Y, 0.0))
-        cx.AddRotateXOp().Set(90.0)
+        cx.AddRotateXOp().Set(90.0)   # Y-up → Z-up
+        cx.AddRotateZOp().Set(90.0)   # white ranks → −X (toward Piper)
+        cx.AddScaleOp().Set(Gf.Vec3f(scale, scale, scale))
     else:
         log("Building simple chessboard + pieces...")
         add_simple_chess(stage, CHESS_PRIM_PATH)
@@ -290,21 +364,31 @@ def setup_world(
         log(f"Saving USD: {save_path}")
         stage.Export(str(save_path))
 
-    # Prefer canonical path if present
+    # Prefer canonical robot root for transforms; keep articulation_path for OmniGraph.
     if stage.GetPrimAtPath(PIPER_PRIM_PATH).IsValid():
         piper_path = PIPER_PRIM_PATH
 
     return {
         "stage": stage,
         "piper_path": piper_path,
+        "articulation_path": articulation_path,
         "chess_path": CHESS_PRIM_PATH,
     }
 
 
-def setup_ros_bridge(simulation_app: Any, piper_path: str) -> str:
+def setup_ros_bridge(
+    simulation_app: Any,
+    piper_path: str,
+    *,
+    use_playback_tick: bool = False,
+) -> str:
     """
     Create Action Graph: subscribe joint commands → ArticulationController,
     publish joint states. Returns graph path.
+
+    When ``use_playback_tick`` is True (PhysX Play), drive the graph from
+    OnPlaybackTick each sim frame. Otherwise use OnImpulseEvent and call
+    ``tick_ros_bridge()`` from the app loop.
     """
     import omni.graph.core as og
     import usdrt.Sdf
@@ -313,15 +397,24 @@ def setup_ros_bridge(simulation_app: Any, piper_path: str) -> str:
     log("Enabling isaacsim.ros2 bridge stack...")
     for ext in ("isaacsim.ros2.core", "isaacsim.ros2.bridge"):
         extensions.enable_extension(ext)
-    simulation_app.update()
+    for _ in range(10):
+        simulation_app.update()
 
     graph_path = "/ActionGraph"
+    tick_node = "OnPlaybackTick" if use_playback_tick else "OnImpulseEvent"
+    tick_type = (
+        "omni.graph.action.OnPlaybackTick"
+        if use_playback_tick
+        else "omni.graph.action.OnImpulseEvent"
+    )
+    tick_out = f"{tick_node}.outputs:tick" if use_playback_tick else f"{tick_node}.outputs:execOut"
+
     try:
         og.Controller.edit(
             {"graph_path": graph_path, "evaluator_name": "execution"},
             {
                 og.Controller.Keys.CREATE_NODES: [
-                    ("OnImpulseEvent", "omni.graph.action.OnImpulseEvent"),
+                    (tick_node, tick_type),
                     ("ReadSimTime", "isaacsim.core.nodes.IsaacReadSimulationTime"),
                     ("Context", "isaacsim.ros2.bridge.ROS2Context"),
                     ("PublishJointState", "isaacsim.ros2.bridge.ROS2PublishJointState"),
@@ -330,10 +423,10 @@ def setup_ros_bridge(simulation_app: Any, piper_path: str) -> str:
                     ("PublishClock", "isaacsim.ros2.bridge.ROS2PublishClock"),
                 ],
                 og.Controller.Keys.CONNECT: [
-                    ("OnImpulseEvent.outputs:execOut", "PublishJointState.inputs:execIn"),
-                    ("OnImpulseEvent.outputs:execOut", "SubscribeJointState.inputs:execIn"),
-                    ("OnImpulseEvent.outputs:execOut", "PublishClock.inputs:execIn"),
-                    ("OnImpulseEvent.outputs:execOut", "ArticulationController.inputs:execIn"),
+                    (tick_out, "PublishJointState.inputs:execIn"),
+                    (tick_out, "SubscribeJointState.inputs:execIn"),
+                    (tick_out, "PublishClock.inputs:execIn"),
+                    (tick_out, "ArticulationController.inputs:execIn"),
                     ("Context.outputs:context", "PublishJointState.inputs:context"),
                     ("Context.outputs:context", "SubscribeJointState.inputs:context"),
                     ("Context.outputs:context", "PublishClock.inputs:context"),
@@ -367,8 +460,8 @@ def setup_ros_bridge(simulation_app: Any, piper_path: str) -> str:
 
     simulation_app.update()
     log(
-        f"ROS2 bridge ready: sub=/{JOINT_COMMANDS_TOPIC} pub=/{JOINT_STATES_TOPIC} "
-        f"robot={piper_path}"
+        f"OmniGraph ROS2 bridge ready: tick={tick_node} "
+        f"sub=/{JOINT_COMMANDS_TOPIC} pub=/{JOINT_STATES_TOPIC} robot={piper_path}"
     )
     return graph_path
 
@@ -378,7 +471,11 @@ def tick_ros_bridge(graph_path: str = "/ActionGraph") -> None:
     import omni.graph.core as og
 
     attr = f"{graph_path}/OnImpulseEvent.state:enableImpulse"
-    og.Controller.set(og.Controller.attribute(attr), True)
+    try:
+        og.Controller.set(og.Controller.attribute(attr), True)
+    except Exception:
+        # Playback-tick graphs need no manual impulse.
+        pass
 
 
 def tick_ros_bridge_and_apply_commands(piper_path: str) -> None:

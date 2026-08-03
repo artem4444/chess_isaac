@@ -1,0 +1,106 @@
+flowchart TB
+  subgraph Apps["Application layer"]
+    MTC["piper_mtc<br/>MoveIt Task Constructor<br/>pick / pick-and-place YAML"]
+    MG["move_group<br/>+ ExecuteTaskSolutionCapability"]
+    RVIZ["RViz<br/>mode:=rviz_isaac"]
+  end
+
+  subgraph WS["ros2-workspaces / multi_arm_ws — ROS 2 Humble"]
+    direction TB
+    BRINGUP["multi_arm_bringup<br/>robot.launch.py"]
+    RSP["robot_state_publisher<br/>URDF + TF"]
+    CM["controller_manager<br/>ros2_control_node @ 100 Hz"]
+
+    subgraph Controllers["Controllers"]
+      JTC["joint_trajectory_controller<br/>joint1–joint6"]
+      GRIP["gripper_controller<br/>joint7"]
+      JSB["joint_state_broadcaster"]
+      JPC["joint_position_controller<br/>inactive by default"]
+    end
+
+    TBS["topic_based_ros2_control<br/>TopicBasedSystem<br/>use_isaac:=true"]
+    MIMIC["joint_states_add_mimic<br/>joint7 → joint8"]
+  end
+
+  subgraph DDS["DDS — ROS_DOMAIN_ID=0 · rmw_fastrtps_cpp"]
+    CMD["/isaac_joint_commands<br/>sensor_msgs/JointState"]
+    STS["/isaac_joint_states<br/>sensor_msgs/JointState"]
+    JS["/joint_states"]
+    JSO["/joint_states_out"]
+    ETS["/execute_task_solution<br/>moveit_task_constructor_msgs"]
+    FJT["FollowJointTrajectory<br/>actions"]
+  end
+
+  subgraph Isaac["chess_isaac — Isaac Sim 6.0.1"]
+    direction TB
+    LAUNCH["launch_world.sh --ros --physics"]
+    WORLD["build_world.py<br/>Piper URDF + chess scene"]
+
+    subgraph OG["OmniGraph /ActionGraph"]
+      TICK["OnPlaybackTick"]
+      CTX["ROS2Context"]
+      SUB["ROS2SubscribeJointState"]
+      PUB["ROS2PublishJointState"]
+      AC["IsaacArticulationController"]
+    end
+
+    ART["PhysicsArticulationRootAPI<br/>/World/piper/Geometry<br/>+ root_joint PhysX APIs"]
+    PHYSX["PhysX timeline.play()"]
+  end
+
+  %% Application flow
+  MTC -->|"plan stages → solution"| ETS
+  ETS --> MG
+  MG --> FJT
+  RVIZ -.->|"display / plan"| MG
+  RVIZ -.-> JSO
+
+  %% Bringup wiring
+  BRINGUP --> RSP
+  BRINGUP --> CM
+  BRINGUP --> MIMIC
+  CM --> JTC
+  CM --> GRIP
+  CM --> JSB
+  CM --> JPC
+  CM --> TBS
+
+  %% Control path
+  FJT --> JTC
+  FJT --> GRIP
+  JTC --> TBS
+  GRIP --> TBS
+  TBS -->|"write commands"| CMD
+  TBS -->|"read feedback"| STS
+  JSB --> JS
+  MIMIC -->|"add mimic joint8"| JSO
+  JS --> MIMIC
+  RSP --> JS
+
+  %% Isaac path
+  LAUNCH --> WORLD
+  WORLD --> OG
+  WORLD --> ART
+  WORLD --> PHYSX
+  TICK --> SUB
+  TICK --> PUB
+  TICK --> AC
+  CTX --> SUB
+  CTX --> PUB
+  CMD --> SUB
+  SUB --> AC
+  AC --> ART
+  ART --> PHYSX
+  PHYSX --> ART
+  ART --> PUB
+  PUB --> STS
+
+  %% Styling
+  classDef app fill:#1e3a5f,stroke:#7eb8da,color:#fff
+  classDef ros fill:#2d4a22,stroke:#8fbc8f,color:#fff
+  classDef dds fill:#4a3f1e,stroke:#daa520,color:#fff
+  classDef isaac fill:#3b1f4a,stroke:#c9a0dc,color:#fff
+  class MTC,MG,RVIZ app
+  class BRINGUP,RSP,CM,JTC,GRIP,JSB,JPC,TBS,MIMIC ros
+  class CMD,STS,JS,JSO,ETS,FJT dds
+  class LAUNCH,WORLD,TICK,CTX,SUB,PUB,AC,ART,PHYSX isaac

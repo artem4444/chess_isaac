@@ -94,8 +94,18 @@ echo "Launching PiPER chess world on DISPLAY=$DISPLAY"
 echo "Isaac: $ISAAC_SIM_ROOT"
 echo "Script: $WORLD_SCRIPT"
 echo "Log: $LOG"
+echo "Args: $*"
 
-nohup vglrun -d egl "${ISAAC_SIM_ROOT}/python.sh" "$WORLD_SCRIPT" "$@" >"$LOG" 2>&1 &
+# VirtualGL is preferred on VNC; fall back to direct python.sh when vglrun is absent.
+if command -v vglrun >/dev/null 2>&1; then
+  LAUNCH_CMD=(vglrun -d egl "${ISAAC_SIM_ROOT}/python.sh" "$WORLD_SCRIPT" "$@")
+  echo "Launcher: vglrun -d egl"
+else
+  LAUNCH_CMD=("${ISAAC_SIM_ROOT}/python.sh" "$WORLD_SCRIPT" "$@")
+  echo "WARNING: vglrun not found — launching without VirtualGL"
+fi
+
+nohup "${LAUNCH_CMD[@]}" >"$LOG" 2>&1 &
 PID=$!
 echo "PID $PID"
 sleep 8

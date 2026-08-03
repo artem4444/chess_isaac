@@ -49,7 +49,7 @@ launch_world.sh
 3. **`scene.py`** builds the stage:
    - ground plane + lights
    - Piper from URDF (`URDFImporter` / Isaac 6 API) → `/World/piper`
-   - chess: procedural cubes (`--chess simple`, default) or OpenChessSet USD (`--chess open`)
+   - chess: OpenChessSet USD realistic pieces (`--chess open`, default) or procedural cubes (`--chess simple`)
 4. **Arm motion** does not use PhysX Play on this host. Joint commands update USD drive/joint-state attributes; `kinematics.py` moves link meshes via FK so the arm stays visually assembled.
 5. **ROS mode** (`--ros`): `RosJointBridge` subscribes `/isaac_joint_commands` and publishes `/isaac_joint_states` (`sensor_msgs/JointState`) for `topic_based_ros2_control` in `ros2-workspaces`. See [Pipeline.md](Pipeline.md).
 

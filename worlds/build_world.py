@@ -4,15 +4,17 @@ Build the PiPER chess world.
 
 Default: poll joint commands from a JSON file (no ROS).
 
-ROS2 path (requires setup_isaac_ros_env.sh via launch_world.sh):
+ROS + PhysX + OmniGraph (preferred for ArticulationRoot / TopicBasedSystem):
+
+  ./scripts/launch_world.sh --ros --physics
+
+  OmniGraph: ROS2SubscribeJointState → ArticulationController
+             ROS2PublishJointState ← PhysX articulation
+  Topics: /isaac_joint_commands, /isaac_joint_states
+
+ROS visual-only (no PhysX Play; Python rclpy FK bridge):
 
   ./scripts/launch_world.sh --ros
-
-Publishes /isaac_joint_states and subscribes /isaac_joint_commands
-(sensor_msgs/JointState) for topic_based_ros2_control/TopicBasedSystem.
-
-Note: --physics is optional and currently crashes PhysX on this host;
-ROS mode uses USD joint targets + rclpy instead of ArticulationController.
 """
 
 from __future__ import annotations
@@ -27,13 +29,24 @@ if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
 from common.paths import DEFAULT_WORLD_USD, JOINT_CMD_FILE, PROJECT_ROOT  # noqa: E402
-from common.scene import log, poll_joint_command_file, setup_world  # noqa: E402
+from common.scene import (  # noqa: E402
+    log,
+    poll_joint_command_file,
+    setup_ros_bridge,
+    setup_world,
+    tick_ros_bridge,
+)
 
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Build PiPER chess Isaac Sim world")
     p.add_argument("--headless", action="store_true")
-    p.add_argument("--chess", choices=("simple", "open"), default="simple")
+    p.add_argument(
+        "--chess",
+        choices=("simple", "open"),
+        default="open",
+        help="Chess visuals: open=ASWF OpenChessSet (realistic), simple=cube placeholders",
+    )
     p.add_argument(
         "--save",
         type=str,
@@ -44,7 +57,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--physics",
         action="store_true",
-        help="Enable PhysX timeline play (unstable on this host; not required for --ros)",
+        help="Enable PhysX timeline play (required for OmniGraph ArticulationController)",
     )
     p.add_argument(
         "--ros",
@@ -54,7 +67,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--ros-self-test",
         action="store_true",
-        help="After ROS bridge starts, run an in-process command/state self-test",
+        help="After ROS bridge starts, run an in-process command/state self-test (rclpy path only)",
     )
     return p.parse_args()
 
@@ -73,10 +86,15 @@ def main() -> int:
     os.environ.setdefault("OMNI_KIT_ALLOW_ROOT", "1")
     log(f"PROJECT_ROOT={PROJECT_ROOT}")
 
+    use_omnigraph = bool(args.ros and args.physics)
+    use_rclpy = bool(args.ros and not args.physics)
+
     if args.ros:
         _check_ros_env()
-        if args.physics:
-            log("WARNING: --physics crashes PhysX on this host; continuing anyway")
+        if use_omnigraph:
+            log("ROS+PhysX: OmniGraph Subscribe/Publish JointState + ArticulationController")
+        else:
+            log("ROS visual mode: Python rclpy bridge (no PhysX Play)")
 
     from isaacsim import SimulationApp
 
@@ -96,16 +114,36 @@ def main() -> int:
         save_path = PROJECT_ROOT / save_path
 
     try:
-        info = setup_world(simulation_app, chess=args.chess, save_path=save_path)
+        info = setup_world(
+            simulation_app,
+            chess=args.chess,
+            save_path=save_path,
+            use_physics=bool(args.physics),
+        )
         piper_path = info["piper_path"]
-        log(f"World ready piper={piper_path}")
+        articulation_path = info.get("articulation_path", piper_path)
+        log(f"World ready piper={piper_path} articulation={articulation_path}")
     except Exception as e:
         log(f"ERROR: {e}")
         simulation_app.close()
         return 1
 
     ros_bridge = None
-    if args.ros:
+    og_graph_path = None
+    if use_omnigraph:
+        try:
+            og_graph_path = setup_ros_bridge(
+                simulation_app, articulation_path, use_playback_tick=True
+            )
+            simulation_app.update()
+        except Exception as e:
+            log(f"ERROR: OmniGraph ROS2 bridge setup failed: {e}")
+            import traceback
+
+            traceback.print_exc()
+            simulation_app.close()
+            return 1
+    elif use_rclpy:
         try:
             from common.ros_control import RosJointBridge, enable_ros2_bridge, run_self_test
 
@@ -139,8 +177,6 @@ def main() -> int:
     timeline = omni.timeline.get_timeline_interface()
     settings = carb.settings.get_settings()
 
-    # PhysX Play aborts on this host (ToolbarPlayButtonClicked → libomni.physx crash).
-    # Keep simulations off unless explicitly requested with --physics.
     if not args.physics:
         settings.set("/app/player/playSimulations", False)
         try:
@@ -150,11 +186,14 @@ def main() -> int:
         except Exception as e:
             log(f"Could not disable physics warm-start: {e}")
         log("Visual mode: posing via joint state/drive targets (no PhysX play).")
-        log("DO NOT press Play in the Isaac toolbar — it crashes PhysX on this host.")
+        log("DO NOT press Play unless you intended --physics.")
     else:
         settings.set("/app/player/playSimulations", True)
         log("Starting timeline (PhysX)...")
         timeline.play()
+        # Warm articulations a few frames before ROS commands arrive.
+        for _ in range(10):
+            simulation_app.update()
 
     if not args.ros:
         try:
@@ -165,6 +204,9 @@ def main() -> int:
         log(f"Polling joint commands from {JOINT_CMD_FILE}")
         log("Control (other terminal — does not kill this process):")
         log("  python3 /workspace/project/chess_isaac/control/publish_joint_commands.py --wave")
+    elif use_omnigraph:
+        log("ROS2 OmniGraph+PhysX: /isaac_joint_commands → ArticulationController → /isaac_joint_states")
+        log("Ready for topic_based_ros2_control")
     else:
         log("ROS2 mode: /isaac_joint_commands → USD targets → /isaac_joint_states")
         log("Ready for topic_based_ros2_control")
@@ -172,13 +214,16 @@ def main() -> int:
     last_seq = -1
     play_warn_count = 0
     while simulation_app.is_running():
-        # If the user hits Play in VNC, stop immediately before PhysX aborts.
         if not args.physics and timeline.is_playing():
             timeline.stop()
             play_warn_count += 1
             if play_warn_count <= 3:
-                log("Blocked Play button — PhysX play crashes on this host. Use ROS/JSON commands.")
-        if ros_bridge is not None:
+                log("Blocked Play button — relaunch with --physics for PhysX/OmniGraph.")
+        if use_omnigraph:
+            # OnPlaybackTick drives the graph; keep play alive.
+            if not timeline.is_playing():
+                timeline.play()
+        elif ros_bridge is not None:
             try:
                 ros_bridge.spin_once()
             except Exception as e:
