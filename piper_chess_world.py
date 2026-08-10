@@ -2,9 +2,9 @@
 """
 PiPER + chess Isaac Sim world — PhysX + OmniGraph ROS bridge.
 
-Builds ground, Piper arm (URDF), chess board, and OpenChessSet pieces, then
-runs PhysX with OmniGraph: /isaac_joint_commands → ArticulationController →
-/isaac_joint_states.
+Builds ground, Piper arm (URDF), chess board, and OpenChessSet pieces (with
+PhysX mass/collision), then runs PhysX with OmniGraph:
+/isaac_joint_commands → ArticulationController → /isaac_joint_states.
 
 Launch:
   ./scripts/launch_world.sh --ros --physics
@@ -63,6 +63,25 @@ BOARD_CENTER_X = 0.35
 BOARD_CENTER_Y = 0.0
 BOARD_THICKNESS = 0.02
 SQUARE = 0.05  # 50 mm → 400 mm playing area
+
+# Realistic PhysX — weighted tournament Staunton (kg) + wood/felt contact.
+CHESS_PIECE_MASS_KG = {
+    "king": 0.016,
+    "queen": 0.014,
+    "rook": 0.010,
+    "bishop": 0.008,
+    "knight": 0.008,
+    "pawn": 0.0055,
+}
+# Wood board ≈ 0.4×0.4×0.02 m at ~650 kg/m³ (static collider; mass unused).
+BOARD_DENSITY_KG_M3 = 650.0
+# Board wood vs piece (felt/plastic foot): moderate friction, low bounce.
+BOARD_STATIC_FRICTION = 0.45
+BOARD_DYNAMIC_FRICTION = 0.35
+BOARD_RESTITUTION = 0.04
+PIECE_STATIC_FRICTION = 0.40
+PIECE_DYNAMIC_FRICTION = 0.30
+PIECE_RESTITUTION = 0.06
 
 JOINT_STIFFNESS = 400.0
 JOINT_DAMPING = 80.0
@@ -308,14 +327,188 @@ def add_simple_chess(stage, parent_path: str = CHESS_PRIM_PATH) -> None:
     )
 
 
+def _piece_kind_from_prim_name(name: str) -> Optional[str]:
+    """Map ChessSet child name (e.g. Wp_pawn_3, B_king_4) → piece kind key."""
+    lower = name.lower()
+    for kind in sorted(CHESS_PIECE_MASS_KG, key=len, reverse=True):
+        if kind in lower:
+            return kind
+    return None
+
+
+def apply_chess_physics(stage, parent_path: str = CHESS_PRIM_PATH) -> None:
+    """Add PhysX collision/mass to board squares (static) and pieces (dynamic).
+
+    Visual meshes stay as authored; this only layers USD Physics APIs + materials.
+    """
+    from pxr import PhysxSchema, Usd, UsdGeom, UsdPhysics, UsdShade
+
+    root = stage.GetPrimAtPath(parent_path)
+    if not root.IsValid():
+        raise RuntimeError(f"Chess root missing for physics: {parent_path}")
+
+    stage.DefinePrim(f"{parent_path}/Looks", "Scope")
+
+    def make_physics_material(
+        name: str,
+        *,
+        static_friction: float,
+        dynamic_friction: float,
+        restitution: float,
+    ) -> UsdShade.Material:
+        mat_path = f"{parent_path}/Looks/{name}"
+        material = UsdShade.Material.Define(stage, mat_path)
+        # PhysicsMaterialAPI on the Material prim (Isaac / UsdPhysics convention).
+        api = UsdPhysics.MaterialAPI.Apply(material.GetPrim())
+        api.CreateStaticFrictionAttr(static_friction)
+        api.CreateDynamicFrictionAttr(dynamic_friction)
+        api.CreateRestitutionAttr(restitution)
+        try:
+            physx_mat = PhysxSchema.PhysxMaterialAPI.Apply(material.GetPrim())
+            physx_mat.CreateFrictionCombineModeAttr("average")
+            physx_mat.CreateRestitutionCombineModeAttr("min")
+        except Exception as e:
+            log(f"PhysxMaterialAPI note ({name}): {e}")
+        return material
+
+    board_mat = make_physics_material(
+        "PhysicsBoardWood",
+        static_friction=BOARD_STATIC_FRICTION,
+        dynamic_friction=BOARD_DYNAMIC_FRICTION,
+        restitution=BOARD_RESTITUTION,
+    )
+    piece_mat = make_physics_material(
+        "PhysicsPiece",
+        static_friction=PIECE_STATIC_FRICTION,
+        dynamic_friction=PIECE_DYNAMIC_FRICTION,
+        restitution=PIECE_RESTITUTION,
+    )
+
+    def bind_physics_material(prim, material: UsdShade.Material) -> None:
+        binding = UsdShade.MaterialBindingAPI.Apply(prim)
+        binding.Bind(
+            material,
+            UsdShade.Tokens.weakerThanDescendants,
+            "physics",
+        )
+
+    n_squares = 0
+    n_pieces = 0
+    for child in root.GetChildren():
+        name = child.GetName()
+        if name == "Looks":
+            continue
+
+        # Procedural board squares → static colliders (Cube geometry).
+        if name.startswith("sq_"):
+            if not child.HasAPI(UsdPhysics.CollisionAPI):
+                UsdPhysics.CollisionAPI.Apply(child)
+            try:
+                if not child.HasAPI(PhysxSchema.PhysxCollisionAPI):
+                    PhysxSchema.PhysxCollisionAPI.Apply(child)
+                pcol = PhysxSchema.PhysxCollisionAPI(child)
+                pcol.CreateContactOffsetAttr(0.002)
+                pcol.CreateRestOffsetAttr(0.0)
+            except Exception as e:
+                log(f"PhysxCollisionAPI on {child.GetPath()} note: {e}")
+            bind_physics_material(child, board_mat)
+            n_squares += 1
+            continue
+
+        kind = _piece_kind_from_prim_name(name)
+        if kind is None:
+            continue
+
+        mass_kg = CHESS_PIECE_MASS_KG[kind]
+        if not child.HasAPI(UsdPhysics.RigidBodyAPI):
+            UsdPhysics.RigidBodyAPI.Apply(child)
+        mass_api = UsdPhysics.MassAPI.Apply(child)
+        mass_api.CreateMassAttr(mass_kg)
+        # Dense wood/resin; density used if mass is recomputed from collision volume.
+        mass_api.CreateDensityAttr(800.0)
+
+        try:
+            if not child.HasAPI(PhysxSchema.PhysxRigidBodyAPI):
+                PhysxSchema.PhysxRigidBodyAPI.Apply(child)
+            prb = PhysxSchema.PhysxRigidBodyAPI(child)
+            prb.CreateLinearDampingAttr(0.8)
+            prb.CreateAngularDampingAttr(1.5)
+            prb.CreateEnableCCDAttr(True)
+            prb.CreateSolverPositionIterationCountAttr(16)
+            prb.CreateSolverVelocityIterationCountAttr(4)
+        except Exception as e:
+            log(f"PhysxRigidBodyAPI on {child.GetPath()} note: {e}")
+
+        bind_physics_material(child, piece_mat)
+
+        mesh_n = 0
+        for prim in Usd.PrimRange(child):
+            if not prim.IsA(UsdGeom.Mesh):
+                continue
+            if not prim.HasAPI(UsdPhysics.CollisionAPI):
+                UsdPhysics.CollisionAPI.Apply(prim)
+            mesh_col = UsdPhysics.MeshCollisionAPI.Apply(prim)
+            # Convex hull is stable for grasping; pieces are genus-0 Staunton meshes.
+            mesh_col.CreateApproximationAttr("convexHull")
+            try:
+                if not prim.HasAPI(PhysxSchema.PhysxCollisionAPI):
+                    PhysxSchema.PhysxCollisionAPI.Apply(prim)
+                pcol = PhysxSchema.PhysxCollisionAPI(prim)
+                pcol.CreateContactOffsetAttr(0.0015)
+                pcol.CreateRestOffsetAttr(0.0)
+            except Exception as e:
+                log(f"PhysxCollisionAPI on mesh {prim.GetPath()} note: {e}")
+            bind_physics_material(prim, piece_mat)
+            mesh_n += 1
+
+        if mesh_n == 0:
+            # Fallback if meshes not yet composed: collider on the piece Xform root.
+            if not child.HasAPI(UsdPhysics.CollisionAPI):
+                UsdPhysics.CollisionAPI.Apply(child)
+            log(f"No Mesh under {child.GetPath()} yet; CollisionAPI on piece root only")
+
+        n_pieces += 1
+
+    board_mass_est = (2 * BOARD_HALF_M) ** 2 * BOARD_THICKNESS * BOARD_DENSITY_KG_M3
+    log(
+        f"Chess PhysX: {n_squares} static board squares, {n_pieces} dynamic pieces "
+        f"(masses {min(CHESS_PIECE_MASS_KG.values())*1e3:.1f}–"
+        f"{max(CHESS_PIECE_MASS_KG.values())*1e3:.1f} g; "
+        f"board wood dens≈{BOARD_DENSITY_KG_M3:.0f} kg/m³ → ~{board_mass_est:.2f} kg if solid)"
+    )
+
+
+def _strip_articulation_root_schemas(prim) -> None:
+    """Remove ArticulationRoot (+ PhysX/Newton variants) from *prim*."""
+    from pxr import UsdPhysics
+
+    try:
+        if prim.HasAPI(UsdPhysics.ArticulationRootAPI):
+            prim.RemoveAPI(UsdPhysics.ArticulationRootAPI)
+    except Exception:
+        pass
+    for schema in (
+        "PhysxArticulationAPI",
+        "PhysicsArticulationRootAPI",
+        "NewtonArticulationRootAPI",
+    ):
+        try:
+            prim.RemoveAppliedSchema(schema)
+        except Exception:
+            pass
+
+
 def ensure_physx_articulation(simulation_app: Any, robot_root: str) -> str:
     """
-    Make the imported Piper reference a PhysX articulation OmniGraph can drive.
+    Ensure a **single** fixed-base ``ArticulationRootAPI`` for PhysX + OmniGraph.
 
-    Isaac 6 URDF import puts ``PhysicsArticulationRootAPI`` on ``{root}/Geometry``.
-    OmniGraph ArticulationController / physx.tensors need a matching path (or the
-    fixed-base convention: API on ``Physics/root_joint``). Returns the prim path
-    to pass as ``robotPath`` / publish target.
+    Isaac 6: with ``fix_base``, the root must sit on the world FixedJoint
+    (``Physics/root_joint``) or the parent of the root rigid body — not on the
+    base link / ``Geometry`` (that yields floating-base + external constraint).
+    Dual roots confuse ArticulationController discovery.
+
+    Returns the single ArticulationRoot prim path for OmniGraph ``robotPath`` /
+    PublishJointState ``targetPrim`` (typically ``…/Physics/root_joint``).
     """
     import omni.usd
     from pxr import PhysxSchema, Usd, UsdPhysics
@@ -325,40 +518,80 @@ def ensure_physx_articulation(simulation_app: Any, robot_root: str) -> str:
     if not root.IsValid():
         raise RuntimeError(f"Robot root missing: {robot_root}")
 
-    geometry = stage.GetPrimAtPath(f"{robot_root}/Geometry")
+    # Relocate any root that still sits on a RigidBody (importer / transformer).
+    try:
+        from isaacsim.asset.importer.utils.impl import asset_utils
+
+        relocated = asset_utils.fix_articulation_root_for_fixed_base(stage)
+        if relocated:
+            log(f"fix_articulation_root_for_fixed_base relocated {relocated} root(s)")
+    except Exception as e:
+        log(f"fix_articulation_root_for_fixed_base note: {e}")
+
     root_joint = stage.GetPrimAtPath(f"{robot_root}/Physics/root_joint")
+    if not root_joint.IsValid():
+        # Older importer names / alternate fix_base joint.
+        for cand in (
+            f"{robot_root}/Physics/root_to_base",
+            f"{robot_root}/fix_base_joint",
+        ):
+            p = stage.GetPrimAtPath(cand)
+            if p.IsValid():
+                root_joint = p
+                break
 
-    # Fixed-base PhysX convention: ArticulationRootAPI on the fixing joint.
+    # Choose the single keep-target: world FixedJoint if present, else existing
+    # non-rigid-body root, else robot_root.
+    keep = None
     if root_joint.IsValid():
-        if not root_joint.HasAPI(UsdPhysics.ArticulationRootAPI):
-            UsdPhysics.ArticulationRootAPI.Apply(root_joint)
-            log(f"Applied PhysicsArticulationRootAPI on {root_joint.GetPath()}")
-        try:
-            if not root_joint.HasAPI(PhysxSchema.PhysxArticulationAPI):
-                PhysxSchema.PhysxArticulationAPI.Apply(root_joint)
-                log(f"Applied PhysxArticulationAPI on {root_joint.GetPath()}")
-        except Exception as e:
-            log(f"PhysxArticulationAPI note: {e}")
+        keep = root_joint
+    else:
+        for p in Usd.PrimRange(root):
+            if p.HasAPI(UsdPhysics.ArticulationRootAPI) and not p.HasAPI(UsdPhysics.RigidBodyAPI):
+                keep = p
+                break
+    if keep is None:
+        keep = root
 
-    # Also ensure Geometry keeps ArticulationRoot (importer default) + Physx API.
-    if geometry.IsValid():
-        if not geometry.HasAPI(UsdPhysics.ArticulationRootAPI):
-            UsdPhysics.ArticulationRootAPI.Apply(geometry)
-        try:
-            if not geometry.HasAPI(PhysxSchema.PhysxArticulationAPI):
-                PhysxSchema.PhysxArticulationAPI.Apply(geometry)
-        except Exception as e:
-            log(f"PhysxArticulationAPI on Geometry note: {e}")
+    # Strip every ArticulationRoot under the robot, then re-apply on *keep* only.
+    stripped: list[str] = []
+    for p in list(Usd.PrimRange(root)):
+        if not p.HasAPI(UsdPhysics.ArticulationRootAPI):
+            continue
+        if p == keep:
+            continue
+        stripped.append(str(p.GetPath()))
+        _strip_articulation_root_schemas(p)
 
-    # Prefer Geometry for OmniGraph robotPath — that is where links/joints hang.
-    art_path = str(geometry.GetPath()) if geometry.IsValid() else robot_root
-    # Discover any ArticulationRoot under the robot for logging.
+    if not keep.HasAPI(UsdPhysics.ArticulationRootAPI):
+        UsdPhysics.ArticulationRootAPI.Apply(keep)
+        log(f"Applied ArticulationRootAPI on {keep.GetPath()}")
+    try:
+        # PhysX self-collision / solver attrs (Isaac 6 also uses NewtonArticulationRootAPI).
+        if not keep.HasAPI(PhysxSchema.PhysxArticulationAPI):
+            PhysxSchema.PhysxArticulationAPI.Apply(keep)
+        try:
+            keep.ApplyAPI("NewtonArticulationRootAPI")
+        except Exception:
+            pass
+    except Exception as e:
+        log(f"PhysxArticulationAPI note: {e}")
+
+    if stripped:
+        log(f"Removed duplicate ArticulationRootAPI from: {stripped}")
+
     roots = [
         str(p.GetPath())
         for p in Usd.PrimRange(root)
         if p.HasAPI(UsdPhysics.ArticulationRootAPI)
     ]
-    log(f"ArticulationRootAPI prims: {roots}; OmniGraph robotPath={art_path}")
+    # OmniGraph PublishJointState requires the ArticulationRoot prim itself
+    # (ancestor /World/piper alone → "Prim … is not an articulation").
+    art_path = str(keep.GetPath())
+    if len(roots) != 1:
+        log(f"WARNING: expected 1 ArticulationRootAPI under {robot_root}, found {len(roots)}: {roots}")
+    else:
+        log(f"Fixed-base ArticulationRootAPI at {roots[0]}; OmniGraph robotPath={art_path}")
     for _ in range(3):
         simulation_app.update()
     return art_path
@@ -447,8 +680,7 @@ def setup_world(
     if not stage.GetPrimAtPath(piper_path).IsValid():
         raise RuntimeError(f"Piper prim missing after URDF import: {piper_path}")
 
-    # Keep URDF reference. ArticulationRootAPI lives on .../Geometry (and for
-    # fixed-base PhysX we also apply it on Physics/root_joint).
+    # Keep URDF reference. Single fixed-base ArticulationRoot on Physics/root_joint.
     log(f"Physics mode: leaving {PIPER_PRIM_PATH} as URDF reference (no FlattenPrims)")
     articulation_path = ensure_physx_articulation(simulation_app, PIPER_PRIM_PATH)
 
@@ -479,6 +711,9 @@ def setup_world(
 
     log("Building procedural chessboard + OpenChessSet piece meshes...")
     add_simple_chess(stage, CHESS_PRIM_PATH)
+    simulation_app.update()
+    log("Applying PhysX properties to chess board + pieces...")
+    apply_chess_physics(stage, CHESS_PRIM_PATH)
     simulation_app.update()
 
     far_corner = math.hypot(BOARD_CENTER_X + BOARD_HALF_M, BOARD_HALF_M)
@@ -1056,7 +1291,14 @@ def main() -> int:
         except Exception as e:
             log(f"FeedbackRecorder tick warning: {e}")
         simulation_app.update()
-        if args.headless and timeline.get_current_time() > 5.0:
+        # Headless smoke: set PIPER_CHESS_HEADLESS_EXIT=1 to stop after ~5s.
+        # Default keeps PhysX+ROS (+ FeedbackRecorder) alive for MTC workflows.
+        if (
+            args.headless
+            and timeline.get_current_time() > 5.0
+            and os.environ.get("PIPER_CHESS_HEADLESS_EXIT", "").strip().lower()
+            in ("1", "true", "yes")
+        ):
             break
 
     timeline.stop()
