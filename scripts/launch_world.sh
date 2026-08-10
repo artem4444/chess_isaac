@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Launch the PiPER chess world into the existing VNC display (:1).
-# Isaac Sim 6.0.1 + VirtualGL EGL.
+# Isaac Sim 6.0.1 + VirtualGL EGL. PhysX + OmniGraph ROS bridge.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-WORLD_SCRIPT="${ROOT}/worlds/build_world.py"
+WORLD_SCRIPT="${ROOT}/piper_chess_world.py"
 LOCAL_ROOT="${PIPER_CHESS_LOCAL_ROOT:-/tmp/piper_chess_runtime}"
 ISAAC_SIM_ROOT="${ISAAC_SIM_ROOT:-/workspace/isaacsim}"
 
@@ -47,8 +47,8 @@ fi
 echo "Stopping any previous Isaac Kit processes..."
 mapfile -t KIT_PIDS < <(
   pgrep -f '/workspace/isaacsim/kit/kit ' || true
-  pgrep -f '/workspace/isaacsim/kit/python/bin/python3 .*/build_world\\.py' || true
-  pgrep -f '/tmp/piper_chess_runtime/worlds/build_world\\.py' || true
+  pgrep -f '/workspace/isaacsim/kit/python/bin/python3 .*/piper_chess_world\\.py' || true
+  pgrep -f '/tmp/piper_chess_runtime/piper_chess_world\\.py' || true
   pgrep -f '/workspace/isaacsim/isaac-sim\\.sh' || true
 )
 # Unique PIDs, never kill self/parent
@@ -69,23 +69,40 @@ sleep 2
 
 echo "Syncing project to local cache: $LOCAL_ROOT"
 mkdir -p "$LOCAL_ROOT"
-if [[ -d "$LOCAL_ROOT/assets/piper" && -f "$LOCAL_ROOT/worlds/build_world.py" ]]; then
-  mkdir -p "$LOCAL_ROOT"/{common,control,worlds,scripts}
-  cp -a "$ROOT/common/." "$LOCAL_ROOT/common/"
-  cp -a "$ROOT/control/." "$LOCAL_ROOT/control/"
-  cp -f "$ROOT/worlds/build_world.py" "$LOCAL_ROOT/worlds/build_world.py"
+if [[ -d "$LOCAL_ROOT/assets/piper" && -f "$LOCAL_ROOT/piper_chess_world.py" ]]; then
+  mkdir -p "$LOCAL_ROOT"/{scripts,mtc_feedback_loop}
+  cp -f "$ROOT/piper_chess_world.py" "$LOCAL_ROOT/piper_chess_world.py"
   cp -f "$ROOT"/scripts/*.sh "$LOCAL_ROOT/scripts/" 2>/dev/null || true
+  # Keep runtime assets matched to this slim tree (URDF/STL + piece USDs).
+  if command -v rsync >/dev/null 2>&1; then
+    mkdir -p "$LOCAL_ROOT/assets"
+    rsync -a --delete "$ROOT/assets/" "$LOCAL_ROOT/assets/"
+  else
+    rm -rf "$LOCAL_ROOT/assets"
+    cp -a "$ROOT/assets" "$LOCAL_ROOT/assets"
+  fi
+  # Guidelines + scripts always; keep existing iter logs in the runtime cache.
+  mkdir -p "$LOCAL_ROOT/mtc_feedback_loop"/{guidelines,scripts,isaac_feedback_logs/_control}
+  cp -a "$ROOT/mtc_feedback_loop/guidelines/." "$LOCAL_ROOT/mtc_feedback_loop/guidelines/"
+  cp -a "$ROOT/mtc_feedback_loop/scripts/." "$LOCAL_ROOT/mtc_feedback_loop/scripts/"
+  cp -f "$ROOT/mtc_feedback_loop/isaac_feedback_logs/README.md" \
+    "$LOCAL_ROOT/mtc_feedback_loop/isaac_feedback_logs/README.md" 2>/dev/null || true
 else
   if command -v rsync >/dev/null 2>&1; then
-    rsync -a "$ROOT/" "$LOCAL_ROOT/"
+    rsync -a --exclude '.git' --exclude '__pycache__' "$ROOT/" "$LOCAL_ROOT/"
   else
     rm -rf "$LOCAL_ROOT"
-    cp -a "$ROOT" "$LOCAL_ROOT"
+    mkdir -p "$LOCAL_ROOT"
+    cp -a "$ROOT/." "$LOCAL_ROOT/"
+    rm -rf "$LOCAL_ROOT/.git"
   fi
 fi
-WORLD_SCRIPT="${LOCAL_ROOT}/worlds/build_world.py"
+WORLD_SCRIPT="${LOCAL_ROOT}/piper_chess_world.py"
 export PIPER_CHESS_ROOT="$LOCAL_ROOT"
 export PYTHONPATH="${LOCAL_ROOT}${PYTHONPATH:+:$PYTHONPATH}"
+# Persist MTC feedback where the agent reads it (not only under /tmp runtime cache).
+export MTC_FEEDBACK_LOGS="${MTC_FEEDBACK_LOGS:-${ROOT}/mtc_feedback_loop/isaac_feedback_logs}"
+mkdir -p "${MTC_FEEDBACK_LOGS}/_control"
 
 LOG="/tmp/piper_chess_world.log"
 rm -f "$LOG"

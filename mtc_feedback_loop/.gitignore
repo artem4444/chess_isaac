@@ -1,0 +1,4 @@
+# Ignore per-iteration dumps (keep schema docs)
+isaac_feedback_logs/iter_*/
+isaac_feedback_logs/latest
+isaac_feedback_logs/_control/active_iteration.json

@@ -2,6 +2,8 @@
 
 Each block below is self-contained (common env first). Copy-paste into a fresh shell.
 
+**Isaac entry point:** [`piper_chess_world.py`](piper_chess_world.py) (PhysX + OmniGraph ROS).
+
 ---
 
 ## T0 — Isaac Sim (PhysX + OmniGraph ROS bridge)
@@ -95,12 +97,12 @@ ros2 launch multi_arm_bringup robot.launch.py robot:=piper_gripper mode:=mtc use
 Ctrl-C the current Isaac terminal first, then force-clear leftovers and relaunch. Only one Kit instance at a time. Do **not** press Play after restart — `--physics` starts the timeline.
 
 ```bash
-pkill -9 -f '/workspace/isaacsim/kit/python/bin/python3 .*/build_world\.py' 2>/dev/null || true
-pkill -9 -f '/tmp/piper_chess_runtime/worlds/build_world\.py' 2>/dev/null || true
+pkill -9 -f '/workspace/isaacsim/kit/python/bin/python3 .*/piper_chess_world\.py' 2>/dev/null || true
+pkill -9 -f '/tmp/piper_chess_runtime/piper_chess_world\.py' 2>/dev/null || true
 pkill -9 -f '/workspace/isaacsim/kit/kit ' 2>/dev/null || true
 pkill -9 -f '/workspace/isaacsim/isaac-sim\.sh' 2>/dev/null || true
 sleep 3
-pgrep -af 'isaacsim/kit|build_world\.py|isaac-sim\.sh' || echo 'Isaac clear'
+pgrep -af 'isaacsim/kit|piper_chess_world\.py|isaac-sim\.sh' || echo 'Isaac clear'
 
 source /opt/ros/humble/setup.bash
 source /workspace/project/ros2-workspaces/multi_arm_ws/install/setup.bash
@@ -110,3 +112,18 @@ tail -f /tmp/piper_chess_world.log
 ```
 
 Wait for `Ready for topic_based_ros2_control`, then **restart T1** (`isaac_control`) so TopicBasedSystem reconnects. Leave T4/T6 alone unless they errored while Isaac was down.
+
+---
+
+## MTC AI feedback loop
+
+Structured Isaac feedback per task-tree execution → `mtc_feedback_loop/isaac_feedback_logs/iter_NNNN/`.
+
+Agent instructions: [`mtc_feedback_loop/guidelines/AGENT_FEEDBACK_LOOP.md`](mtc_feedback_loop/guidelines/AGENT_FEEDBACK_LOOP.md)
+
+```bash
+# After T0+T1+T4 are up:
+TASK=pick TARGET_SQUARE=d2 \
+  /workspace/project/chess_isaac/mtc_feedback_loop/scripts/run_mtc_iteration.sh
+cat /workspace/project/chess_isaac/mtc_feedback_loop/isaac_feedback_logs/latest/08_verdict.json
+```
